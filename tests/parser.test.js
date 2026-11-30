@@ -21,7 +21,7 @@ if (!m) {
 const sandbox = {};
 vm.createContext(sandbox);
 vm.runInContext(
-    m[1] + "\n;this.__api = { trimStr, detectFormat, parseLyrics, parseLRC, parseSRT, parseASS, sortEntries, mergeSameTime, fillLCREnds, buildEntries, fmtTime, lrcStamp, srtTime, toSRT };",
+    m[1] + "\n;this.__api = { trimStr, detectFormat, parseLyrics, parseLRC, parseSRT, parseASS, sortEntries, mergeSameTime, pairBilingual, fillLCREnds, buildEntries, fmtTime, lrcStamp, srtTime, toSRT, toLRCBlock };",
     sandbox
 );
 const api = sandbox.__api;
@@ -401,6 +401,91 @@ group("SRT 导出格式", () => {
     eq(api.toSRT([]), "", "空条目导出为空文本");
 });
 
+/* ---------------- v1.9.6 回归：回写往返 ---------------- */
+group("v1.9.6 回写往返（解析后再创建）", () => {
+    // 面板点「解析」会把一团文本整理回一行一句；再点「创建」会重新解析这段文本。
+    // 旧版用空格拼接多行文本，双语会被压平，创建出来只剩单语。
+    const blob = "[ti:x][00:01.00]Hello[00:01.00]你好[00:05.50]Come[00:05.50]我来";
+    const r1 = api.buildEntries(blob, { mergeSameTime: true, capSeconds: 8, lastDur: 3 });
+    eq(r1.entries.length, 2, "首次解析：2 句");
+    eq(r1.entries[0].text, "Hello\r你好", "首次解析：双语成层");
+
+    const rewritten = api.toLRCBlock(r1.entries);
+    eq(rewritten.split("\r").length, 4, "改写后双语各占一行");
+    ok(rewritten.indexOf("[00:01.00]Hello") === 0, "回写保留时间戳与原小数位");
+
+    const r2 = api.buildEntries(rewritten, { mergeSameTime: true, capSeconds: 8, lastDur: 3 });
+    eq(r2.entries.length, 2, "二次解析：句数不变");
+    eq(r2.entries[0].text, "Hello\r你好", "二次解析：双语仍是两层（不被压平）");
+    eq(r2.entries[0].start, r1.entries[0].start, "二次解析：入点不变");
+    eq(r2.entries[0].end, r1.entries[0].end, "二次解析：出点不变");
+
+    const tri = "[00:01.00]A\n[00:01.00]B\n[00:01.00]C\n[00:04.00]D";
+    const t1 = api.buildEntries(tri, { mergeSameTime: true });
+    const t2 = api.buildEntries(api.toLRCBlock(t1.entries), { mergeSameTime: true });
+    eq(t2.entries.length, 2, "三语往返：句数不变");
+    eq(t2.entries[0].text.split("\r").length, 3, "三语往返：仍为三行");
+
+    // 自带出点必须保留，否则 KRC 往返会从 2.5s 变成末句默认 3s
+    const krc = api.buildEntries("[00:01.00,2500]出点句\n[00:05.00]下一句", {});
+    approx(krc.entries[0].end, 3.5, "KRC 出点 2.5s");
+    const krc2 = api.buildEntries(api.toLRCBlock(krc.entries), {});
+    approx(krc2.entries[0].end, 3.5, "KRC 往返出点不丢");
+    ok(api.toLRCBlock(krc.entries).indexOf("[00:01.00,2500]") === 0, "回写带 [,时长]");
+
+    // 普通 LRC 不写死出点，否则改文本后时间不跟着走
+    const plain = api.buildEntries("[00:01.00]A\n[00:05.00]B", {});
+    ok(api.toLRCBlock(plain.entries).indexOf(",") < 0, "普通 LRC 回写不带时长");
+
+    const prec = api.buildEntries("[00:01.067]A\n[00:02.5]B", {});
+    ok(api.toLRCBlock(prec.entries).indexOf("[00:01.067]") === 0, "回写保留 3 位小数");
+});
+
+/* ---------------- v1.9.6 回归：同刻判定 ---------------- */
+group("v1.9.6 同刻判定（不再误并快歌）", () => {
+    const fast = "[00:01.00]one\n[00:01.40]two\n[00:01.80]three";
+    const mg = api.buildEntries(fast, { mergeSameTime: true });
+    eq(mg.entries.length, 3, "相隔 0.4s 的三句不被合并");
+    eq(mg.entries[0].text, "one", "第一句仍是单行");
+    const sp = api.buildEntries(fast, { mergeSameTime: false });
+    eq(sp.entries.length, 3, "分离模式也不误配");
+    eq(sp.entries[1].subIndex, undefined, "0.4s 后的句子不算副语");
+
+    const krcBi = api.buildEntries("[00:01.00,2000]EN\n[00:01.00,2500]中文\n[00:06.00]x", { mergeSameTime: true });
+    eq(krcBi.entries.length, 2, "KRC 双语出点不同仍合并");
+    eq(krcBi.entries[0].text, "EN\r中文", "KRC 双语成层");
+    approx(krcBi.entries[0].end, 3.5, "合并取较晚出点");
+
+    const srtBi = api.buildEntries(
+        "1\n00:00:01,000 --> 00:00:04,000\nEN\n\n2\n00:00:01,000 --> 00:00:05,000\n中文\n",
+        { mergeSameTime: true }
+    );
+    eq(srtBi.entries.length, 1, "SRT 同刻不同出点合并");
+    approx(srtBi.entries[0].end, 5.0, "SRT 合并取较晚出点");
+
+    const srtSep = api.buildEntries(
+        "1\n00:00:01,000 --> 00:00:03,000\nEN\n\n2\n00:00:01,000 --> 00:00:05,000\n中文\n",
+        { mergeSameTime: false }
+    );
+    eq(srtSep.entries[1].subIndex, 1, "SRT 分离副语标记");
+    approx(srtSep.entries[0].end, 5.0, "分离时主句也统一到较晚出点");
+    approx(srtSep.entries[1].end, 5.0, "分离时副语出点一致");
+});
+
+/* ---------------- v1.9.6 回归：负偏移与 0 时长 ---------------- */
+group("v1.9.6 负偏移 / 0 时长", () => {
+    const neg = api.buildEntries("[offset:-2000]\n[00:01.00]early\n[00:04.00]late", {});
+    approx(neg.entries[0].start, 0, "负 offset：入点钳制到 0");
+    approx(neg.entries[1].start, 2, "负 offset：后续时间正常平移");
+    ok(neg.entries[0].end > neg.entries[0].start, "负 offset：出点仍大于入点");
+
+    const zero = api.buildEntries("[00:01.00,0]零时长\n[00:02.00]下一句", {});
+    ok(zero.entries[0].end > zero.entries[0].start, "0 时长条目被补出点");
+    ok(api.toSRT(zero.entries).indexOf("00:00:01,000 --> 00:00:01,000") < 0, "不导出 0 长字幕");
+
+    eq(api.parseLyrics("[00:01.00,0]A").entries[0].end, null, "0 时长视为无出点");
+});
+
 /* ---------------- ExtendScript (ES3) 语法卫生 ---------------- */
 /* Node --check 按 ES2015+ 解析，查不出 ES3 保留字与新语法问题；
  * 这类错误只在 AE 里爆发（如“非法使用保留字”），所以在这里做静态扫描。 */
@@ -423,6 +508,96 @@ group("ExtendScript (ES3) 语法卫生", () => {
     ok(!/\bJSON\b/.test(src), "无 JSON（ExtendScript 无可靠内置 JSON）");
     // 数组的 indexOf/filter 等是 ES5，字符串的 indexOf 是 ES3：检查数组变量上的 indexOf 难以静态判断，
     // 这里只标记裸 Array.prototype 方法调用（点号前的字母后跟 .indexOf( 常见于字符串，放行）。
+});
+
+/* ---------------- AE 层行为（mock，无需 AE） ---------------- */
+group("AE 时间轴行为（mock AE）", () => {
+    function makeAE() {
+        const layers = [];
+        function doc(t) {
+            return { text: t, fontSize: 60, applyFill: true, fillColor: [1, 1, 1], applyStroke: false, justification: 0 };
+        }
+        function layer(td) {
+            const L = {
+                name: "", startTime: 0, inPoint: 0, outPoint: 0, selected: false,
+                keys: [], pos: null, doc: td,
+                property(n) {
+                    if (n === "ADBE Text Document") {
+                        return {
+                            get value() { return L.doc; },
+                            setValue(v) { L.doc = v; },
+                            setValueAtTime(t, v) { L.keys.push({ t: t, text: v.text }); L.doc = v; }
+                        };
+                    }
+                    if (n === "ADBE Position") return { setValue(v) { L.pos = v; } };
+                    return null;
+                }
+            };
+            return L;
+        }
+        const comp = {
+            name: "mockComp", frameRate: 30, width: 1920, height: 1080,
+            layers: { addText(td) { const L = layer(td); layers.push(L); return L; } }
+        };
+        const sb = {
+            app: {
+                project: { activeItem: comp, items: { addComp() { return comp; } } },
+                beginUndoGroup() {}, endUndoGroup() {}
+            },
+            CompItem: function () {}, Panel: function () {},
+            Window: function () {
+                return {
+                    orientation: "", alignChildren: [], spacing: 0, margins: 0,
+                    layout: { layout() {}, resize() {} },
+                    add() {
+                        return {
+                            preferredSize: [0, 0], text: "", value: false, helpTip: "", onClick: null,
+                            graphics: { newPen() { return {}; }, PenType: { SOLID_COLOR: 0 } },
+                            notify() {},
+                            add() { return { preferredSize: [0, 0], text: "", value: false }; }
+                        };
+                    },
+                    center() {}, show() {}
+                };
+            },
+            TextDocument: function (t) { return doc(t); },
+            ParagraphJustification: { CENTER_JUSTIFY: 0, LEFT_JUSTIFY: 1, RIGHT_JUSTIFY: 2 },
+            File: {}, $: { os: "Macintosh OS 10.15" },
+            system: { callSystem() {} }, alert() {}, confirm() { return true; }
+        };
+        sb.__layers = layers;
+        return sb;
+    }
+
+    function run(text, perLine) {
+        const sb = makeAE();
+        vm.createContext(sb);
+        vm.runInContext(src, sb); // 整个脚本（含 UI 与 AE 层）
+        sb.BambooLyric.applyToAE({
+            text: text, mergeSameTime: true, lastDur: 3, perLine: perLine,
+            size: 60, color: [1, 1, 1], just: 0, x: 960, y: 940, offset: 0,
+            useActive: false, fps: 30, compW: 1920, compH: 1080,
+            compName: "mockComp", nameFromText: true
+        });
+        return sb.__layers;
+    }
+
+    const keys = run("[00:01.00]前\n[00:31.00]后", false)[0].keys;
+    eq(keys.length, 4, "单层模式：2 句 + 2 个清空帧");
+    eq(keys[0].text, "前", "单层模式：第一句");
+    approx(keys[1].t, 9, "单层模式：间奏开始清空（出点封顶 8s）");
+    eq(keys[1].text, "", "单层模式：清空帧文本为空");
+    eq(keys[2].text, "后", "单层模式：第二句");
+    eq(keys[3].text, "", "单层模式：末句后清空");
+
+    const tight = run("[00:01.00]A\n[00:05.00]B", false)[0].keys;
+    eq(tight.length, 3, "单层模式：无间奏不插多余清空帧（同一时刻不双打点）");
+
+    const srt = "1\n00:00:01,000 --> 00:00:20,000\n长句\n\n2\n00:00:05,000 --> 00:00:06,000\n短句\n\n3\n00:00:07,000 --> 00:00:08,000\n末句";
+    const ls = run(srt, true);
+    approx(ls[0].outPoint, 5, "每句一层：重叠长句被收短到下一句出现");
+    approx(ls[1].inPoint, 5, "每句一层：后一句保留原入点");
+    ok(ls.every(L => L.outPoint > L.inPoint), "每句一层：没有 0 长度图层");
 });
 
 /* ---------------- 汇总 ---------------- */

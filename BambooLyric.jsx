@@ -1,5 +1,5 @@
 ﻿/* =====================================================================
- * BambooLyric · 歌词/字幕转 AE 文本图层 v1.9.5
+ * BambooLyric · 歌词/字幕转 AE 文本图层 v1.9.6
  * 作者：Tree-people   https://space.bilibili.com/1308214993
  * ---------------------------------------------------------------------
  * 思路：LRC / SRT / VTT / ASS 本身就带时间轴，把带轴的歌词直接
@@ -15,15 +15,26 @@
  *   - 回写保真：整理分行时按源文件原小数位回写（3 位仍是 3 位）
  *   - 解析诊断：预览时报告跳过的无法识别行数
  *
- * 安装：把本文件复制到
+ * v1.9.6（Windows / macOS 双平台）：
+ *   - 修复：点「解析」再点「创建」会把双语压成单语（回写改为逐行带时间戳）
+ *   - 修复：自带出点（KRC/LRCX）在回写后被丢弃，往返出点会变
+ *   - 修复：单层关键帧模式在句末不清空，间奏处上一句一直挂着
+ *   - 修复：同刻不同出点的双语（KRC 2.0s vs 2.5s）不合并，两个图层叠在一起
+ *   - 修复：0.5s 容差误把快歌里相隔 0.3~0.4s 的连续两句并成双语
+ *   - 修复：负 offset / 0 时长可能产生 0 长或越界到负时间的条目与字幕
+ *   - mac：导入文件按 UTF-8 → GBK → Big5 → 系统编码依次回退，支持多选合并
+ *   - mac：面板加宽、导出对话框不带扩展名时的处理、覆盖确认
+ *
+ * 安装：把本文件复制到（Windows）
  *   <AE安装目录>\Support Files\Scripts\ScriptUI Panels\
+ *   （macOS） /Applications/Adobe After Effects <版本>/Scripts/ScriptUI Panels/
  * 重启 AE，在「窗口」菜单底部打开面板；
  * 也可通过 文件 > 脚本 > 运行脚本文件 直接运行。
  * ===================================================================== */
 
 (function (thisObj) {
 
-    var SCRIPT_TITLE = "BambooLyric v1.9.5";
+    var SCRIPT_TITLE = "BambooLyric v1.9.6";
     var PREF_KEY = "BambooLyricText";
 
     /* ========== PARSER-BEGIN ========== */
@@ -32,7 +43,6 @@
 
     var DEFAULT_LAST_DUR = 3;  // LRC 末句默认显示时长(秒)
     var DEFAULT_CAP_SEC = 8;   // 无出点句子的默认最长显示时长(秒)
-    var MERGE_TOL_MS = 500;    // 双语合并阈值(毫秒)
     var MIN_DUR_SEC = 0.05;         // 无出点句子的最短显示时长(秒)
     var MAX_TOKENS_PER_LINE = 2000; // 单行时间令牌上限（防异常输入）
 
@@ -129,6 +139,8 @@
     }
 
     /* ---------- LRC 及一切"时间戳+文本"变体 ---------- */
+    function nonNegativeMs(ms) { return ms < 0 ? 0 : ms; } // 负 offset 可能把入点推到 0 之前
+
     function parseLRC(text) { // 返回 { entries: 毫秒条目, skipped: 无法识别行数 }
         var lines = text.split(/\r\n|\r|\n/);
         var out = [];
@@ -154,10 +166,11 @@
             if (!tokens.length) {
                 var wm = line.match(LRC_WORD_RE); // 无行首时间但有逐字标签：用第一个逐字时间兜底
                 if (wm) {
-                    var wMs = parseInt(wm[1], 10) * 60000 + parseInt(wm[2], 10) * 1000 + fracToMs(wm[3]);
+                    var wMs = nonNegativeMs(parseInt(wm[1], 10) * 60000 + parseInt(wm[2], 10) * 1000 +
+                                            fracToMs(wm[3]) + fileOffsetMs);
                     var wTxt = cleanLyricText(line.replace(LRC_WORD_STRIP_RE, ""));
                     if (wTxt && wTxt !== "//") { // "//" 为网易云等占位行，过滤
-                        out.push({ startMs: wMs + fileOffsetMs, endMs: null, text: wTxt,
+                        out.push({ startMs: wMs, endMs: null, text: wTxt,
                                    fracStr: (wm[3] !== undefined ? wm[3] : ""), idx: out.length });
                     }
                     continue;
@@ -183,11 +196,16 @@
                 if (!tokens[p].span) continue; // 纯时间无文本（间奏标记）
                 var spanText = cleanLyricText(tokens[p].span);
                 if (spanText === "//") continue; // 网易云等歌词文件的占位行
+                var stMs = nonNegativeMs(tokens[p].ms + fileOffsetMs);
+                // 0/负时长视为"未给出点"，交给 fillLCREnds 补，避免导出 1.000 --> 1.000 的空字幕
+                var enMs = (tokens[p].durMs !== null && tokens[p].durMs > 0) ?
+                           stMs + tokens[p].durMs : null;
                 out.push({
-                    startMs: tokens[p].ms + fileOffsetMs,
-                    endMs: (tokens[p].durMs !== null) ? tokens[p].ms + fileOffsetMs + tokens[p].durMs : null,
+                    startMs: stMs,
+                    endMs: enMs,
                     text: spanText,
                     fracStr: tokens[p].fracStr,
+                    hasDur: enMs !== null, // 源文件自带出点：回写时保留，避免往返丢时长
                     idx: out.length
                 });
             }
@@ -216,7 +234,8 @@
                     startMs: hmsToMs(m[1], m[2], m[3], m[4]),
                     endMs: hmsToMs(m[5], m[6], m[7], m[8]),
                     text: "",
-                    fracStr: null,
+                    fracStr: padLeft3(hmsToMs(m[1], m[2], m[3], m[4]) % 1000), // 回写保毫秒
+                    hasDur: true,
                     idx: entries.length
                 };
                 entries.push(cur);
@@ -298,6 +317,7 @@
                 end: (e.endMs === null) ? null : e.endMs / 1000,
                 text: e.text,
                 fracStr: e.fracStr,
+                hasDur: !!e.hasDur,
                 idx: i
             });
         }
@@ -319,49 +339,67 @@
         return entries;
     }
 
-    function isBilingualPair(prev, e) { // 同刻多语言判定：LRC(无出点)开始差<阈值；带出点者开始+出点完全相同
-        if (!prev) return false;
-        var isLrcPair = e.end === null && prev.end === null &&
-                        Math.abs(e.start - prev.start) * 1000 < MERGE_TOL_MS;
-        var isSubPair = prev.end !== null && e.end !== null &&
-                        prev.start === e.start && prev.end === e.end;
-        return isLrcPair || isSubPair;
+    /* 同刻多语言判定：入点必须完全相同（整数毫秒来源，天然相等）。
+     * 不再用"差 < 0.5s"的容差——那会把快歌里 0.3~0.4s 的连续两句误并成双语。
+     * 出点允许不同：KRC/LRCX 双语时长常见 2.0s/2.5s，翻译字幕也常比原句短，
+     * 只要入点一致就视为同一句的多种语言，按组统一出点，不再叠在一起。 */
+    function sameStart(prev, e) {
+        return !!prev && Math.abs(e.start - prev.start) < 0.0005;
+    }
+
+    function asGroupFirst(prev, e) {
+        if (!sameStart(prev, e)) return false;
+        return e.text !== prev.text; // 同刻同文本视作重复，另行去重
     }
 
     function mergeSameTime(entries) {
-        var out = [];
+        var out = [], last = null;
         for (var i = 0; i < entries.length; i++) {
             var e = entries[i];
-            var prev = out.length ? out[out.length - 1] : null;
-            if (isBilingualPair(prev, e)) {
-                if (prev.text === e.text) continue; // 同刻同文本的重复条目去重
-                if (e.fracStr && e.fracStr.length > (prev.fracStr || "").length) prev.fracStr = e.fracStr;
-                prev.text += "\r" + e.text;
+            if (sameStart(last, e)) {
+                if (last.text === e.text) continue; // 同刻同文本的重复条目去重
+                if (e.fracStr && e.fracStr.length > (last.fracStr || "").length) last.fracStr = e.fracStr;
+                last.text += "\r" + e.text;
+                if (e.end !== null && (last.end === null || e.end > last.end)) last.end = e.end; // 组取最晚出点
                 continue;
             }
-            out.push(e);
+            var copy = {};
+            for (var ck in e) { if (e.hasOwnProperty(ck)) copy[ck] = e[ck]; }
+            out.push(copy);
+            last = copy; // 拷贝后再挂行，避免改动调用方传入的原始条目
         }
         return out;
     }
 
     function pairBilingual(entries) { // 不合并时：同刻多语言配对——时间轴统一（时长一致），
         // 第一句为主句，其后每种语言标 subIndex（创建时在 AE 里自动下移，避免重合）
-        var out = [];
+        var out = [], host = null, groupSeq = 0;
         for (var i = 0; i < entries.length; i++) {
             var e = entries[i];
-            var prev = out.length ? out[out.length - 1] : null;
-            if (isBilingualPair(prev, e)) {
-                if (prev.text === e.text) continue; // 同刻同文本的重复条目去重
-                if (prev.subIndex === undefined) prev.subIndex = 0; // 主句
+            if (asGroupFirst(host, e)) {
+                if (host.subIndex === undefined) {
+                    host.subIndex = 0; // 主句
+                    groupSeq = 0;
+                    var head = {};
+                    for (var hk in host) { if (host.hasOwnProperty(hk)) head[hk] = host[hk]; }
+                    out[out.length - 1] = head; // 主句复制后再挂副语标记（不改动调用方数组）
+                    host = head;
+                }
+                if (host.end !== null && (e.end === null || e.end > host.end)) host.end = e.end; // 组统一取最晚出点
                 var copy = {};
                 for (var k in e) { if (e.hasOwnProperty(k)) copy[k] = e[k]; }
-                copy.start = prev.start;
-                copy.end = prev.end;
-                copy.subIndex = prev.subIndex + 1;
+                copy.start = host.start;
+                copy.end = host.end;
+                groupSeq++;
+                copy.subIndex = groupSeq;
                 out.push(copy);
                 continue;
             }
-            out.push(e);
+            if (sameStart(host, e)) continue; // 同刻同文本的重复条目去重
+            var first = {};
+            for (var fk in e) { if (e.hasOwnProperty(fk)) first[fk] = e[fk]; }
+            out.push(first);
+            host = first;
         }
         return out;
     }
@@ -373,7 +411,7 @@
             var e = entries[i];
             if (e.end !== null) continue;
             var j = i + 1;
-            while (j < entries.length && entries[j].start <= e.start) j++; // 跳过同刻的多语言句
+            while (j < entries.length && Math.abs(entries[j].start - e.start) < 0.0005) j++; // 跳过同刻的多语言句
             var next = (j < entries.length) ? entries[j].start : (e.start + lastDur);
             if (next <= e.start) next = e.start + lastDur;
             e.end = Math.max(e.start + MIN_DUR_SEC, Math.min(next, e.start + capSec));
@@ -392,6 +430,34 @@
         return { format: res.format, entries: entries, skipped: res.skipped };
     }
 
+    /* ---------- 无损回写 ----------
+     * 把解析结果整理成"一行一句"的文本，供面板在整段一团粘贴后回填。
+     * 双语层的每一行单独带时间戳（同刻两行），而不是压成一行空格——
+     * 否则用户先点「解析」再点「创建」时，读回的是被压平的单语文本。
+     * 自带出点（KRC/LRCX）用 [mm:ss.xxx,时长ms] 写回，往返不丢出点。 */
+    function linesOfEntry(e) {
+        return String(e.text).split("\r");
+    }
+
+    function toLRCBlock(entries, lineBreak) {
+        var nl = lineBreak || "\r"; // ScriptUI 多行文本框默认用 \r 才换行
+        var out = [];
+        for (var i = 0; i < entries.length; i++) {
+            var e = entries[i];
+            var ms = Math.round(e.start * 1000);
+            var stamp = (e.fracStr === undefined || e.fracStr === null) ?
+                        lrcStamp({ start: e.start }) : lrcStamp(e);
+            // 只有源文件本来就有出点时，才写 [时间,时长]；普通 LRC 仍由下一句推算，
+            // 这样用户改文本/挪时间后出点会跟着走，不会被冻成固定时长。
+            var durMs = e.hasDur ? Math.round(e.end * 1000) - ms : null;
+            if (durMs !== null && durMs <= 0) durMs = null; // 交错的时间轴，宁可不锁时长
+            var tagged = (durMs !== null) ? "[" + stamp + "," + durMs + "]" : "[" + stamp + "]";
+            var sub = linesOfEntry(e);
+            for (var k = 0; k < sub.length; k++) out.push(tagged + sub[k]);
+        }
+        return out.join(nl);
+    }
+
     /* ========== PARSER-END ========== */
 
     /* ==================== AE 辅助 ==================== */
@@ -399,6 +465,7 @@
     var SUB_LINE_GAP = 1.35;   // 分离双语：副语行距 = 字号 × 该值
     var NAME_MAX_CHARS = 24;   // 图层名取首行时的截断长度
     var COMP_TAIL_SEC = 2;     // 新建合成：末句之后的余量(秒)
+    var NEWLINE = "\r";        // ScriptUI 多行文本框用 \r 才会显示为换行（Win/mac 一致）
     var AUTHOR_NAME = "Tree-people";
     var AUTHOR_URL = "https://space.bilibili.com/1308214993";
     var AUTHOR_COLOR = [0.2, 0.5, 1]; // 署名按钮文字颜色（蓝色，链接感）
@@ -475,20 +542,24 @@
                 if (!L) { failed++; continue; }
                 var p = getSourceTextProp(L); // 体检式补写：样式已生效则跳过写入（多数版本走此快路径，约省一半逐层开销）
                 if (p) {
-                    try {
-                        var td2 = p.value;
-                        if (!styleApplied(td2, o)) {
+                    var td2 = null;
+                    try { td2 = p.value; } catch (eRead) { td2 = null; }
+                    if (!td2 || !styleApplied(td2, o)) { // 读不到属性也算没生效：mac 上个别版本返回 null
+                        try {
+                            if (!td2) td2 = new TextDocument(it.text);
                             td2.text = it.text;
                             styleTD(td2, o);
                             p.setValue(td2);
-                        }
-                    } catch (eRe) {}
+                        } catch (eRe) {}
+                    }
                 }
                 var yy = o.y + (it.subIndex ? dy * it.subIndex : 0);
                 setLayerPosition(L, o.x, yy);
                 L.startTime = it.s;
                 L.inPoint = it.s;
                 L.outPoint = it.e;
+                // 先设 inPoint 再设 outPoint 在部分 AE 版本里会被钳制；统一按当前合成帧率兜底
+                if (L.outPoint <= L.inPoint) L.outPoint = L.inPoint + 1 / comp.frameRate;
                 L.name = layerName(it, o, i);
                 newLayers.push(L);
                 made++;
@@ -522,14 +593,29 @@
         try { td = stProp.value; } catch (eRead) { td = null; }
         if (!td) td = new TextDocument(list[0].text);
         styleTD(td, o); // 模板确保带样式（多套一遍的代价仅此一次）
+        var made = 0;
         for (var i = 0; i < list.length; i++) {
-            td.text = list[i].text;
-            stProp.setValueAtTime(list[i].s, td);
+            try {
+                td.text = list[i].text;
+                stProp.setValueAtTime(list[i].s, td);
+                // 句末清空：否则上一句会一直挂到下一句出现，间奏处不消失。
+                // 下一句紧接同一时刻开始时不清空——否则同一时间会有"空/新句"两个关键帧，
+                // 谁生效取决于 AE 的求值顺序，可能闪一帧空白。
+                var nextS = (i + 1 < list.length) ? list[i + 1].s : null;
+                var hasGap = (nextS === null) ? (list[i].e > list[i].s) : (list[i].e < nextS - 0.0005);
+                if (hasGap && list[i].e > list[i].s) {
+                    td.text = "";
+                    stProp.setValueAtTime(list[i].e, td);
+                }
+                made++;
+            } catch (eKey) {
+                // 单句关键帧失败不中断整批
+            }
         }
         L.outPoint = list[list.length - 1].e;
         L.inPoint = L.startTime;
         L.selected = true;
-        return { made: 1, failed: 0 };
+        return { made: 1, failed: list.length - made };
     }
 
     function applyToAE(o, pre) { // pre: 可选的已解析结果（buildEntries 返回值），避免重复解析
@@ -551,17 +637,33 @@
         app.beginUndoGroup("BambooLyric 歌词转文本");
         try {
             if (!comp) {
-                var total = res.entries[res.entries.length - 1].end + o.offset + COMP_TAIL_SEC;
+                // 负偏移可能让末句出点早于 0：合成时长必须为正
+                var total = Math.max(0, res.entries[res.entries.length - 1].end + o.offset) + COMP_TAIL_SEC;
                 comp = app.project.items.addComp(o.compName, o.compW, o.compH, 1, Math.max(5, total), o.fps);
                 try { comp.openInViewer(); } catch (eOpen) {}
             }
             var fps = comp.frameRate;
             var list = [];
+            var overlapTrimmed = 0;
+            var lastHost = null; // 上一句主句（副语与主句同时段，不参与重叠判定）
             for (var i = 0; i < res.entries.length; i++) {
                 var e = res.entries[i];
                 var s = Math.max(0, snapToFrames(e.start + o.offset, fps));
-                var en = Math.max(s + 1 / fps, snapToFrames(e.end + o.offset, fps));
-                list.push({ s: s, e: en, text: e.text, subIndex: e.subIndex });
+                var endSec = (e.end === null || e.end === undefined) ? e.start + 1 : e.end; // 兜底：不许出现 NaN
+                var en = Math.max(s + 1 / fps, snapToFrames(endSec + o.offset, fps));
+                // 时间重叠的歌词（SRT 长句跨过后续多句）在"每句一层"下会同时显示、
+                // 同一位置互相糊住：把前一句收短到后一句出现时，后一句照常显示。
+                var isHost = (e.subIndex === undefined || e.subIndex === 0);
+                if (o.perLine && isHost && lastHost && s < lastHost.e - 1 / (fps * 2)) {
+                    if (s > lastHost.s) { lastHost.e = s; overlapTrimmed++; }
+                    else { // 被完全包含：前一句不动，这一句给一帧，别让它 0 长消失
+                        en = s + 1 / fps;
+                        overlapTrimmed++;
+                    }
+                }
+                var item = { s: s, e: en, text: e.text, subIndex: e.subIndex };
+                list.push(item);
+                if (isHost) lastHost = item;
             }
             var justMap = [
                 ParagraphJustification.CENTER_JUSTIFY,
@@ -579,6 +681,7 @@
                        comp.name + "」创建 " + r.made + " 个文本图层。";
             done += "\n耗时：创建 " + createMs + " ms（每层约 " + Math.round(createMs / Math.max(1, r.made)) + " ms）";
             if (res.skipped) done += "\n（跳过了 " + res.skipped + " 行无法识别的内容）";
+            if (overlapTrimmed) done += "\n（有 " + overlapTrimmed + " 句与上一句时间重叠，已收短到不遮挡）";
             if (r.failed) done += "\n注意：有 " + r.failed + " 句创建失败被跳过。";
             return done;
         } finally {
@@ -586,27 +689,38 @@
         }
     }
 
-    function readTextSmart(f) { // 优先按 UTF-8 读，出现乱码回退 GBK（常见于老LRC）
+    function readWithEncoding(f, enc) { // 用指定编码整读一个文件；失败返回 null
         try {
-            f.encoding = "UTF8";
+            f.encoding = enc;
             if (!f.open("r")) return null;
             var t = f.read();
             f.close();
-            if (t.indexOf("\uFFFD") >= 0) {
-                try {
-                    f.encoding = "GBK";
-                    if (f.open("r")) {
-                        var t2 = f.read();
-                        f.close();
-                        if (t2.indexOf("\uFFFD") < 0) t = t2;
-                    }
-                } catch (e2) {}
-            }
-            return t;
+            return (t === undefined || t === null) ? null : String(t);
         } catch (e) {
             try { f.close(); } catch (e2) {}
             return null;
         }
+    }
+
+    function looksGarbled(t) { // U+FFFD 或成片控制字符，视为编码猜错
+        if (!t) return true;
+        if (t.indexOf("\uFFFD") >= 0) return true;
+        var ctrl = t.match(/[\u0000-\u0008\u000E-\u001F]/g);
+        return !!(ctrl && ctrl.length > t.length / 40); // 少量控制字符可能来自歌词时间轴，不算乱码
+    }
+
+    function readTextSmart(f) { // 依次尝试 UTF-8 / GBK / Big5 / System：
+        // 老 LRC 多为 GBK（Windows 中文站导出）；mac 上 GBK 支持不稳定，故备 Big5 与系统默认，
+        // 不能像旧版那样在 mac 上直接宣告"无法读取"。
+        var encs = ["UTF8", "GBK", "Big5", "System"];
+        var best = null;
+        for (var i = 0; i < encs.length; i++) {
+            var t = readWithEncoding(f, encs[i]);
+            if (t === null) continue;
+            if (!looksGarbled(t)) return t;
+            if (best === null) best = t;
+        }
+        return best;
     }
 
     /* ---------- 首选项 ---------- */
@@ -661,13 +775,18 @@
             return isNaN(v) ? def : v;
         }
 
+        /* 面板宽度：Windows 上 390 刚好；Mac 上 ScriptUI 控件内边距更大、
+         * 且「导入文件…」等按钮文字更宽，390 会挤成两三行，故加宽。 */
+        var isMac = ($.os.indexOf("Mac") >= 0);
+        var PANEL_W = isMac ? 460 : 390;
+
         /* 输入区 */
         var input = pal.add("edittext", undefined, "", { multiline: true, scrolling: true });
-        input.preferredSize = [390, 130];
+        input.preferredSize = [PANEL_W, 130];
         input.helpTip = "粘贴 LRC / SRT / VTT / ASS 歌词或字幕";
 
         var preview = pal.add("statictext", undefined, "支持 LRC / SRT / VTT / ASS，粘贴后点「解析」预览");
-        preview.preferredSize = [390, 16];
+        preview.preferredSize = [PANEL_W, 16];
 
         var rBtns = row(pal);
         var btnParse = rBtns.add("button", undefined, "解析");
@@ -715,9 +834,9 @@
         lab(rMisc, "上限(秒)");
         var capField = fld(rMisc, 42, "8");
         capField.helpTip = "无出点的句子最多显示这么久（防止间奏处一句词拖堂很久）";
-        var chkMerge = rMisc.add("checkbox", undefined, "合并双语 (差<0.5s)");
+        var chkMerge = rMisc.add("checkbox", undefined, "合并双语 (同刻)");
         chkMerge.value = true;
-        chkMerge.helpTip = "勾选：同刻多语言并成一个图层多行显示；不勾：每种语言独立图层，翻译自动排在下方（不重合、时长一致），可单独做动画";
+        chkMerge.helpTip = "勾选：同刻(时间戳相同)的多语言并成一个图层多行显示；不勾：每种语言独立图层，翻译自动排在下方（不重合、时长一致），可单独做动画";
 
         /* 目标合成 */
         var rTgt = row(pal);
@@ -732,7 +851,7 @@
         var hField = fld(rTgt, 52, "1080");
 
         var btnGo = pal.add("button", undefined, "创建 AE 文本图层");
-        btnGo.preferredSize = [390, 34];
+        btnGo.preferredSize = [PANEL_W, 34];
 
         /* 作者 */
         var rAuthor = row(pal);
@@ -813,14 +932,6 @@
         }
 
         /* ---- 事件 ---- */
-        function normalizeEntries(entries) { // 整段一行 → 一行一句（按LRC格式、原小数位回填到文本框）
-            var out = [];
-            for (var n = 0; n < entries.length; n++) {
-                out.push("[" + lrcStamp(entries[n]) + "]" +
-                         entries[n].text.split("\r").join(" "));
-            }
-            return out.join("\r"); // ScriptUI 多行文本框必须用 \r 才显示为换行
-        }
         function isBlob(s) { return s.indexOf("\n") < 0 && s.indexOf("\r") < 0; }
 
         btnParse.onClick = function () {
@@ -831,13 +942,13 @@
                 preview.text = "⚠ 未识别到时间轴（支持 LRC / SRT / VTT / ASS）";
                 return;
             }
-            if (isBlob(raw) && res.entries.length > 1) input.text = normalizeEntries(res.entries);
+            if (isBlob(raw) && res.entries.length > 1) input.text = toLRCBlock(res.entries, NEWLINE);
             preview.text = res.format + " · " + res.entries.length + " 句 · " +
                 fmtTime(res.entries[0].start) + " → " + fmtTime(res.entries[res.entries.length - 1].end) +
                 (res.skipped ? " · 跳过 " + res.skipped + " 行" : "");
         };
 
-        btnSample.onClick = function () { input.text = SAMPLE_LRC; };
+        btnSample.onClick = function () { input.text = SAMPLE_LRC.split("\n").join(NEWLINE); };
 
         btnClear.onClick = function () {
             input.text = "";
@@ -845,12 +956,25 @@
         };
 
         btnFile.onClick = function () {
-            var f = File.openDialog("选择歌词/字幕文件", "*.lrc;*.srt;*.vtt;*.ass;*.ssa;*.txt");
-            if (!f) return;
-            var t = readTextSmart(f);
-            if (t === null) { alert("无法读取该文件。"); return; }
-            input.text = t;
+            // 多选：mac 上常一次挑整张专辑的字幕；单选时行为不变
+            var fs = File.openDialog("选择歌词/字幕文件（可多选）", "*.lrc;*.srt;*.vtt;*.ass;*.ssa;*.txt", true);
+            if (!fs) return;
+            if (!(fs instanceof Array)) fs = [fs];
+            var texts = [], failed = [];
+            for (var fi = 0; fi < fs.length; fi++) {
+                var t = readTextSmart(fs[fi]);
+                if (t === null) { failed.push(fs[fi].name); continue; }
+                t = t.replace(/\r\n|\r|\n/g, NEWLINE); // ScriptUI 文本框在 Win/mac 都认 \r
+                if (texts.length) texts.push(""); // 多文件之间留空行，避免末句与下一文件首句粘连
+                texts.push(t);
+            }
+            if (!texts.length) {
+                alert("无法读取所选文件" + (failed.length ? "：" + failed.join("、") : "。"));
+                return;
+            }
+            input.text = texts.join(NEWLINE);
             btnParse.notify("onClick"); // 顺带解析预览（内容为一团时会自动整理分行）
+            if (failed.length) alert("以下文件读取失败已跳过：\n" + failed.join("\n"));
         };
 
         btnExport.onClick = function () {
@@ -867,14 +991,22 @@
             }
             var f = File.saveDialog("导出 SRT 到…", "*.srt");
             if (!f) return;
+            // mac 的保存对话框能不带扩展名；重建时一律用 fsName（.path 在 mac 上是 POSIX 路径）
             if (!/\.srt$/i.test(f.fsName)) f = new File(f.fsName + ".srt");
+            if (f.exists) {
+                if (!confirm("该文件已存在，是否覆盖？\n" + f.fsName)) return;
+            }
             var lines = [];
             for (var i = 0; i < res.entries.length; i++) {
                 lines.push({
-                    start: res.entries[i].start + o.offset, // 尊重面板上的时间偏移
-                    end: res.entries[i].end + o.offset,
+                    start: Math.max(0, res.entries[i].start + o.offset), // 尊重面板上的时间偏移
+                    end: Math.max(0, res.entries[i].end + o.offset),
                     text: res.entries[i].text
                 });
+            }
+            // 截到 0 秒后可能变成 0 长（或反向）条目：给个最短时长，避免 PR 拒收
+            for (var li = 0; li < lines.length; li++) {
+                if (lines[li].end <= lines[li].start) lines[li].end = lines[li].start + MIN_DUR_SEC;
             }
             var ok = false;
             var errMsg = "";
@@ -931,16 +1063,18 @@
             }
             var parseMs = new Date().getTime() - tParse;
             if (isBlob(o.text) && res.entries.length > 1) {
-                input.text = normalizeEntries(res.entries);
+                input.text = toLRCBlock(res.entries, NEWLINE);
             }
             var msg;
             try {
                 msg = applyToAE(o, res);
             } catch (e) {
-                msg = "创建失败：" + e.toString() + "（第 " + e.line + " 行）";
+                msg = "创建失败：" + e.toString() + (e.line ? "（第 " + e.line + " 行）" : "");
             }
             savePrefs();
-            alert(msg + "\n耗时：解析 " + parseMs + " ms");
+            // 只在真的创建了东西时才报耗时，避免失败弹窗里出现无意义的"耗时"
+            if (msg.indexOf("完成") === 0) alert(msg + "\n耗时：解析 " + parseMs + " ms");
+            else alert(msg);
         };
 
         pal.layout.layout(true);
