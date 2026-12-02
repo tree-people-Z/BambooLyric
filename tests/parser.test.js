@@ -21,7 +21,9 @@ if (!m) {
 const sandbox = {};
 vm.createContext(sandbox);
 vm.runInContext(
-    m[1] + "\n;this.__api = { trimStr, detectFormat, parseLyrics, parseLRC, parseSRT, parseASS, sortEntries, mergeSameTime, pairBilingual, fillLCREnds, buildEntries, fmtTime, lrcStamp, srtTime, toSRT, toLRCBlock };",
+    m[1] + "\n;this.__api = { trimStr, detectFormat, parseLyrics, parseLRC, parseSRT, parseASS, " +
+    "parseTTML, parseSAMI, sortEntries, mergeSameTime, pairBilingual, fillLCREnds, buildEntries, " +
+    "fmtTime, lrcStamp, srtTime, toSRT, toLRCBlock, bakeOffset, timeOverlapRatio, alignTimes };",
     sandbox
 );
 const api = sandbox.__api;
@@ -65,15 +67,16 @@ group("LRC 解析", () => {
     eq(res.format, "LRC", "格式识别为 LRC");
     eq(res.entries.length, 7, "7 条（元信息/空行/无标签文本被跳过，多时间戳拆分）");
 
-    approx(res.entries[0].start, 1.5, "offset:+500 生效（1.00 + 0.5s）");
+    // LRC 规范：offset 正值 = 歌词提前出现（时间减 500ms）
+    approx(res.entries[0].start, 0.5, "offset:+500 提前 0.5s（1.00 − 0.5s）");
     eq(res.entries[0].text, "Hello darkness my old friend", "第一句文本");
     eq(res.entries[1].text, "你好 黑暗 我的老朋友", "第二句文本");
-    approx(res.entries[2].start, 6.0, "第三句 5.50 + 0.5");
+    approx(res.entries[2].start, 5.0, "第三句 5.50 − 0.5");
 
     const rep = res.entries.filter(e => e.text === "重复段");
     eq(rep.length, 2, "多时间戳 [00:30.20][01:00.00] 拆成两条");
-    approx(rep[0].start, 30.7, "重复段 #1 时间");
-    approx(rep[1].start, 60.5, "重复段 #2 时间");
+    approx(rep[0].start, 29.7, "重复段 #1 时间");
+    approx(rep[1].start, 59.5, "重复段 #2 时间");
 
     const because = res.entries.filter(e => e.text.indexOf("Because") >= 0);
     eq(because.length, 1, "增强型逐字行");
@@ -83,6 +86,116 @@ group("LRC 解析", () => {
     ok(res.entries.every(e => e.end === null), "LRC 原始解析无出点");
 });
 
+group("任意格式粘贴：YRC/QRC、TTML、SAMI、单行一团、混排", () => {
+    // 网易云 YRC / QQ 音乐 QRC：行首时间 + (起点,时长[,0]) 逐字
+    const yrc = api.buildEntries("[1000,2000](1000,200,0)你(1200,200,0)好(1400,200,0)世界", {});
+    eq(yrc.entries.length, 1, "YRC 行可解析");
+    eq(yrc.entries[0].text, "你好世界", "YRC 逐字标签已剥离");
+    approx(yrc.entries[0].start, 1, "YRC 起始时间");
+    approx(yrc.entries[0].end, 3, "YRC 自带时长");
+
+    const qrc = api.buildEntries("[3000,2000](3000,200)第(3200,200)二句", {});
+    eq(qrc.entries[0].text, "第二句", "QRC 两段式逐字标签已剥离");
+
+    // 括号数字出现在歌词正文里时不能被当成逐字标签抹掉
+    const bracket = api.buildEntries("[00:01.00](1984,2001) 是年份", {});
+    eq(bracket.entries[0].text, "(1984,2001) 是年份", "正文括号数字不被误剥");
+    const twoYears = api.buildEntries("[00:01.00](1984,2001)(2001,2005) 两个年份", {});
+    eq(twoYears.entries[0].text, "(1984,2001)(2001,2005) 两个年份", "正文多个括号数字（后面有空格）不被误剥");
+    const inSentence = api.buildEntries("[00:01.00]Call me (123,456) now", {});
+    eq(inSentence.entries[0].text, "Call me (123,456) now", "句中括号数字不被误剥");
+    const noSpace = api.buildEntries("[00:01.00](1984,2001)年发行", {});
+    eq(noSpace.entries[0].text, "(1984,2001)年发行", "无空格紧贴汉字时也不误剥（普通 LRC）");
+    const noSpaceTwo = api.buildEntries("[00:01.00](1984,2001)(2001,2005)年发行", {});
+    eq(noSpaceTwo.entries[0].text, "(1984,2001)(2001,2005)年发行", "普通 LRC 多个括号数字紧贴汉字也不误剥");
+
+    // Apple Music TTML
+    const ttml = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>",
+        "<p begin=\"00:00:01.000\" end=\"00:00:03.000\">Hello</p>",
+        "<p begin=\"00:00:04.000\" end=\"00:00:06.500\">你好<br/>第二行</p>",
+        "<p begin=\"12.5s\" end=\"15s\">按秒计时</p>",
+        "</div></body></tt>"
+    ].join("\n");
+    eq(api.detectFormat(ttml), "TTML", "TTML 识别");
+    const tr = api.buildEntries(ttml, {});
+    eq(tr.entries.length, 3, "TTML 三个段落");
+    eq(tr.entries[0].text, "Hello", "TTML 正文");
+    eq(tr.entries[1].text, "你好\r第二行", "TTML <br/> 转换行");
+    approx(tr.entries[1].start, 4, "TTML 起始时间");
+    approx(tr.entries[1].end, 6.5, "TTML 结束时间");
+    approx(tr.entries[2].start, 12.5, "TTML 秒为单位的时间");
+
+    // Windows Media SAMI
+    const sami = [
+        "<SAMI><HEAD><TITLE>歌词</TITLE></HEAD><BODY>",
+        "<SYNC Start=1000><P Class=KRCC>Hello &amp; goodbye",
+        "<SYNC Start=4000><P Class=KRCC>你好",
+        "<SYNC Start=7000><P Class=KRCC>&nbsp;",
+        "</BODY></SAMI>"
+    ].join("\r\n");
+    eq(api.detectFormat(sami), "SAMI", "SAMI 识别");
+    const sr = api.buildEntries(sami, {});
+    eq(sr.entries.length, 2, "SAMI 两个句子（空白 SYNC 只负责结束）");
+    eq(sr.entries[0].text, "Hello & goodbye", "SAMI 实体解码");
+    approx(sr.entries[0].end, 4, "SAMI 出点=下一个 SYNC");
+
+    // 复制丢换行：整段 SRT 挤成一行
+    const blob = "1 00:00:01,000 --> 00:00:03,000 Hello 2 00:00:04,000 --> 00:00:06,000 World";
+    const br = api.buildEntries(blob, {});
+    eq(br.entries.length, 2, "单行 SRT 整段可切开");
+    eq(br.entries[0].text, "Hello", "单行 SRT 第一条正文");
+    eq(br.entries[1].text, "World", "单行 SRT 第二条正文");
+
+    // 末条正文以数字结尾时（年份/数字歌词）不能被当成下一条序号剥掉
+    const numTail = api.buildEntries(
+        "1 00:00:01,000 --> 00:00:03,000 Hello 2024 2 00:00:04,000 --> 00:00:06,000 World 1999", {});
+    eq(numTail.entries[0].text, "Hello 2024", "单行 SRT 中间条结尾数字保留");
+    eq(numTail.entries[1].text, "World 1999", "单行 SRT 末条结尾数字保留");
+
+    // VTT 被压成一行时同样能切开
+    const vttBlob = api.buildEntries("WEBVTT 00:01.000 --> 00:03.000 Hello 00:04.000 --> 00:06.000 World", {});
+    eq(vttBlob.entries.length, 2, "单行 VTT 整段可切开");
+    eq(vttBlob.entries[1].text, "World", "单行 VTT 第二条正文");
+
+    // 同一次粘贴里 LRC 与 SRT 混用（双语文件格式不一致）
+    const mixed = "[00:01.00]Hello\n[00:05.00]Again\n\n" +
+        "1\n00:00:01,000 --> 00:00:03,000\n你好\n\n" +
+        "2\n00:00:05,000 --> 00:00:07,000\n再来";
+    const mx = api.buildEntries(mixed, { mergeSameTime: true });
+    eq(mx.entries.length, 2, "LRC + SRT 混排不丢行");
+    eq(mx.entries[0].text, "Hello\r你好", "混排同刻合并为双语");
+
+    // LRC + ASS：双语两个版本格式不同（网易云 LRC + 字幕组 ASS）
+    const assMix = "[00:01.00]Hello\n\n[Events]\n" +
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,你好";
+    const am = api.buildEntries(assMix, { mergeSameTime: true });
+    eq(am.entries.length, 1, "LRC + ASS 混排不丢行");
+    eq(am.entries[0].text, "Hello\r你好", "LRC + ASS 同刻合并");
+
+    // 顺序反过来，合并层行序应跟随粘贴顺序
+    const assFirst = "[Events]\n" +
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,你好\n\n[00:01.00]Hello";
+    eq(api.buildEntries(assFirst, { mergeSameTime: true }).entries[0].text, "你好\rHello",
+        "ASS 在前时双语行序跟随粘贴顺序");
+    eq(api.buildEntries(assFirst, { mergeSameTime: true }).skipped, 0,
+        "混排时另一种格式的行不计入跳过诊断");
+
+    // SRT 在前、LRC 在后：LRC 行不能被当成 SRT 正文（会重复或串行）
+    const srtThenLrc = "1\n00:00:01,000 --> 00:00:03,000\nHello\n\n" +
+        "2\n00:00:05,000 --> 00:00:07,000\nWorld\n\n[00:01.00]你好\n[00:05.00]世界";
+    const sl = api.buildEntries(srtThenLrc, { mergeSameTime: true });
+    eq(sl.entries.length, 2, "SRT + LRC 混排不重复不串行");
+    eq(sl.entries[0].text, "Hello\r你好", "SRT + LRC 同刻合并");
+
+    // SRT/VTT 的样式标签与实体
+    const styled = "WEBVTT\n\n00:01.000 --> 00:03.000\n<v 旁白>Tom &amp; Jerry</v>\n{\\an8}<i>第二行</i>";
+    eq(api.buildEntries(styled, {}).entries[0].text, "Tom & Jerry\r第二行", "VTT 标签/实体/覆盖标签清理");
+});
+
 group("LRC 出点补全 + 双语合并", () => {
     const res = api.buildEntries(LRC1, { mergeSameTime: true, lastDur: 3 });
     eq(res.entries.length, 5, "双语对合并后剩 5 句");
@@ -90,10 +203,10 @@ group("LRC 出点补全 + 双语合并", () => {
     ok(res.entries[0].text.indexOf("你好 黑暗") >= 0, "合并文本包含翻译");
     const starts = res.entries.map(e => e.start);
     const ends = res.entries.map(e => e.end);
-    approx(starts[0], 1.5, "排序后首句开始 1.5");
-    approx(ends[0], 6.0, "LRC 出点 = 下一句入点");
-    approx(ends[1], 12.8, "出点顺延");
-    approx(ends[4], 63.5, "最后一句出点 = 入点 + 末句时长 3s");
+    approx(starts[0], 0.5, "排序后首句开始 0.5（offset +500 提前）");
+    approx(ends[0], 5.0, "LRC 出点 = 下一句入点");
+    approx(ends[1], 11.8, "出点顺延");
+    approx(ends[4], 62.5, "最后一句出点 = 入点 + 末句时长 3s");
     ok(ends.every((e, i) => e > starts[i]), "所有出点 > 入点");
 });
 
@@ -474,10 +587,17 @@ group("v1.9.6 同刻判定（不再误并快歌）", () => {
 
 /* ---------------- v1.9.6 回归：负偏移与 0 时长 ---------------- */
 group("v1.9.6 负偏移 / 0 时长", () => {
+    // 负 offset = 整体延后（规范：正提前、负延后）
     const neg = api.buildEntries("[offset:-2000]\n[00:01.00]early\n[00:04.00]late", {});
-    approx(neg.entries[0].start, 0, "负 offset：入点钳制到 0");
-    approx(neg.entries[1].start, 2, "负 offset：后续时间正常平移");
+    approx(neg.entries[0].start, 3, "负 offset：整体延后 2s");
+    approx(neg.entries[1].start, 6, "负 offset：后续时间同步平移");
     ok(neg.entries[0].end > neg.entries[0].start, "负 offset：出点仍大于入点");
+
+    // 正 offset 很大时会把入点推到 0 之前，必须钳到 0 且不出负时间
+    const clamped = api.buildEntries("[offset:5000]\n[00:01.00]early\n[00:04.00]late", {});
+    approx(clamped.entries[0].start, 0, "大正 offset：入点钳制到 0");
+    eq(clamped.entries.length, 2, "大正 offset：两句不会被当成双语合并");
+    ok(clamped.entries[0].end > clamped.entries[0].start, "钳制后出点仍大于入点");
 
     const zero = api.buildEntries("[00:01.00,0]零时长\n[00:02.00]下一句", {});
     ok(zero.entries[0].end > zero.entries[0].start, "0 时长条目被补出点");
@@ -569,16 +689,16 @@ group("AE 时间轴行为（mock AE）", () => {
         return sb;
     }
 
-    function run(text, perLine) {
+    function run(text, perLine, extra) {
         const sb = makeAE();
         vm.createContext(sb);
         vm.runInContext(src, sb); // 整个脚本（含 UI 与 AE 层）
-        sb.BambooLyric.applyToAE({
+        sb.BambooLyric.applyToAE(Object.assign({
             text: text, mergeSameTime: true, lastDur: 3, perLine: perLine,
             size: 60, color: [1, 1, 1], just: 0, x: 960, y: 940, offset: 0,
             useActive: false, fps: 30, compW: 1920, compH: 1080,
             compName: "mockComp", nameFromText: true
-        });
+        }, extra || {}));
         return sb.__layers;
     }
 
@@ -598,6 +718,201 @@ group("AE 时间轴行为（mock AE）", () => {
     approx(ls[0].outPoint, 5, "每句一层：重叠长句被收短到下一句出现");
     approx(ls[1].inPoint, 5, "每句一层：后一句保留原入点");
     ok(ls.every(L => L.outPoint > L.inPoint), "每句一层：没有 0 长度图层");
+
+group("代码审查修复：双语修剪 / 压帧 / 单层关键帧", () => {
+    const srt = [
+        "1", "00:00:01,000 --> 00:00:03,000", "Hello", "",
+        "2", "00:00:01,000 --> 00:00:06,000", "你好（更长）", "",
+        "3", "00:00:04,000 --> 00:00:05,000", "Next"
+    ].join("\n");
+    const ls = run(srt, true, { mergeSameTime: false });
+    approx(ls[0].outPoint, 4, "主句被收到下一句入点");
+    approx(ls[1].outPoint, 4, "副语跟随主句一起收短（不遮挡 Next）");
+    approx(ls[1].inPoint, ls[0].inPoint, "副语与主句同入点");
+    approx(ls[2].inPoint, 4, "下一句不受影响");
+    const sh = run("[00:01.00]第一句\n[00:02.00]第二句\n[00:04.00]第三句", true, { offset: -2 });
+    ok(sh[0].inPoint !== sh[1].inPoint, "前两句不再落在同一帧");
+    ok(sh[1].inPoint > sh[0].inPoint, "顺序保持：第二句在第一句之后");
+    ok(sh.every(L => L.outPoint > L.inPoint), "没有 0 长度图层");
+    ok(sh[1].inPoint >= sh[0].outPoint - 1e-6, "顺延后前一句已收短，不叠帧");
+
+    const mg = api.buildEntries("[offset:-2000]\n[00:01.00]第一句\n[00:02.00]第二句\n[00:04.00]第三句",
+        { mergeSameTime: true });
+    eq(mg.entries.length, 3, "负 offset 是延后，不会把两句并成双语");
+
+    const huge = api.buildEntries("[offset:99999]\n[00:01.00]甲\n[00:05.00]乙", { mergeSameTime: true });
+    eq(huge.entries.length, 2, "极端 offset 把两句都钳到 0 时也不当作双语合并");
+    const srtWrap = "1\n00:00:01,000 --> 00:00:05,000\nA\n\n2\n00:00:02,000 --> 00:00:03,000\nB";
+    const L = run(srtWrap, false)[0];
+    approx(L.outPoint, 5, "整层出点取最大出点（5s），不是最后一条的 3s");
+    var sorted = true;
+    for (var i = 1; i < L.keys.length; i++) if (L.keys[i].t < L.keys[i - 1].t) sorted = false;
+    ok(sorted, "关键帧按时间递增写入（AE 不接受乱序打点）");
+    var five = L.keys.filter(k => Math.abs(k.t - 5) < 1e-6);
+    ok(five.length > 0, "5s 处有清空帧，长句按自己的出点结束");
+
+    // 长句包短句：短句结束后长句要重新贴回来，不能空到长句出点
+    const wrap = "1\n00:00:01,000 --> 00:00:10,000\n长句\n\n2\n00:00:02,000 --> 00:00:03,000\n短句\n\n" +
+        "3\n00:00:04,000 --> 00:00:05,000\n末句";
+    const W = run(wrap, false)[0];
+    const at3 = W.keys.filter(k => Math.abs(k.t - 3) < 1e-6);
+    ok(at3.length > 0 && at3[at3.length - 1].text === "长句", "短句结束后长句重新显示");
+});
+
+group("回写往返：hasDur / 显式时长 / 大分钟数", () => {
+    const t1 = "[00:01.000]EN\n[00:01.000,5000]中文";
+    const first = api.buildEntries(t1, { mergeSameTime: true });
+    approx(first.entries[0].end, 6, "合并后出点 6s");
+    const second = api.buildEntries(api.toLRCBlock(first.entries), { mergeSameTime: true });
+    approx(second.entries[0].end, 6, "往返后出点仍是 6s（hasDur 不再丢失）");
+
+    const sep = api.buildEntries(t1, { mergeSameTime: false });
+    approx(sep.entries[0].end, 6, "分离模式：主句无出点时采用副语的显式时长");
+    approx(sep.entries[1].end, 6, "分离模式：副语保留显式时长");
+
+    const hh = api.buildEntries("[01:40:00.00]一百分钟", {});
+    approx(hh.entries[0].start, 6000, "小时位可解析");
+    const hhBack = api.toLRCBlock(hh.entries);
+    eq(api.buildEntries(hhBack, {}).entries.length, 1, ">99 分钟回写后仍可解析（不再丢行）");
+
+    const big = api.parseLyrics("[100:30.00]百分钟");
+    eq(big.entries.length, 1, "[100:30.00] 被识别为 mm:ss 而不是元信息");
+    approx(big.entries[0].start, 6030, "100:30 = 6030s");
+});
+
+group("offset 语义与小数位保真", () => {
+    // 规范：正 offset = 歌词提前
+    approx(api.buildEntries("[offset:1000]\n[00:05.00]X", {}).entries[0].start, 4, "[offset:+1000] 提前到 4s");
+    approx(api.buildEntries("[offset:-1000]\n[00:05.00]X", {}).entries[0].start, 6, "[offset:-1000] 延后到 6s");
+
+    const r = api.buildEntries("[offset:500]\n[00:01.00]A", {});
+    const back = api.toLRCBlock(r.entries);
+    approx(api.buildEntries(back, {}).entries[0].start, r.entries[0].start, "offset 后的毫秒不被源小数位覆盖");
+    eq(back, "[00:00.50]A", "回写按实际时间生成小数位");
+});
+
+group("格式变体：KRC / SRT 缺空行 / ASS 负时间", () => {
+    eq(api.buildEntries("[1000,2000]<0,500,0>Hello <500,500,0>world", {}).entries[0].text,
+        "Hello world", "KRC 逐字标签已剥离");
+
+    const srt = api.buildEntries("1\n00:00:01,000 --> 00:00:02,000\n1984\n2\n00:00:03,000 --> 00:00:04,000\n第二句", {});
+    eq(srt.entries[0].text, "1984", "缺空行时序号不再并入正文");
+    eq(srt.entries.length, 2, "缺空行仍能切成两条");
+
+    const ass = api.parseASS("[Events]\nFormat: Layer, Start, End, Style, Text\n" +
+        "Dialogue: 0,-0:00:01.00,0:00:02.00,D,前奏字");
+    approx(ass.entries[0].startMs, 0, "ASS 负时间钳到 0（不再变成 +1s）");
+    approx(ass.entries[0].endMs, 2000, "ASS 出点不变");
+
+    const midText = api.parseASS("[Events]\nFormat: Layer, Start, End, Text, Style\n" +
+        "Dialogue: 0,0:00:01.00,0:00:02.00,你好,默认");
+    eq(midText.entries[0].text, "你好", "ASS Text 不在末列时不吞掉后续字段");
+
+    // 从字幕软件里只复制了 Dialogue 行、没有 Format：末字段当正文，别整行丢掉
+    const bare = api.parseASS("Dialogue: 0,0:00:01.00,0:00:03.00,你好");
+    eq(bare.entries.length, 1, "无 Format 的四段 Dialogue 行可解析");
+    eq(bare.entries[0].text, "你好", "无 Format 时末字段作为正文");
+
+    // ASS 矢量绘图 {\p1}...{\p0} 是图形指令，不是字幕
+    const draw = api.parseASS("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0{\\p0}");
+    eq(draw.entries.length, 0, "纯矢量绘图行不产生字幕");
+    const drawText = api.parseASS("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\p1}m 0 0{\\p0}正文");
+    eq(drawText.entries[0].text, "正文", "矢量绘图后面的文字保留");
+
+    // 反向时间轴（出点早于入点）不能产生 0 长图层
+    const reversed = api.buildEntries("1\n00:00:05,000 --> 00:00:03,000\n倒序", {});
+    ok(reversed.entries[0].end > reversed.entries[0].start, "反向 SRT 出点被补正");
+});
+
+group("多文件导入：多语言对轴（保持各自时间码）", () => {
+    // 同一首歌的中英两版：时间码相同 → 合并成双语，不做任何平移
+    const en = "[00:01.00]Hello\n[00:05.00]Again";
+    const zh = "[00:01.00]你好\n[00:05.00]再来";
+    const merged = api.buildEntries(en + "\n" + zh, { mergeSameTime: true });
+    eq(merged.entries.length, 2, "同刻两语言合并为 2 句");
+    eq(merged.entries[0].text, "Hello\r你好", "第一句双语成层");
+    approx(merged.entries[0].start, 1, "时间码未被平移");
+
+    // 两个文件都带同样的 offset 时，烘焙后仍应保持同刻并合并
+    const enOffset = "[offset:1000]\n[00:02.00]Hello\n[00:06.00]Again";
+    const zhOffset = "[offset:1000]\n[00:02.00]你好\n[00:06.00]再来";
+    const bakedEn = api.bakeOffset(enOffset);
+    const bakedZh = api.bakeOffset(zhOffset);
+    ok(bakedEn.indexOf("offset") < 0 && bakedZh.indexOf("offset") < 0, "烘焙后不再保留 offset 行");
+    const paired = api.buildEntries(bakedEn + "\n" + bakedZh, { mergeSameTime: true });
+    eq(paired.entries.length, 2, "两侧同 offset 时仍能合并");
+    eq(paired.entries[0].text, "Hello\r你好", "双语成层");
+    approx(paired.entries[0].start, 1, "offset:1000 使 2.00 提前到 1.00");
+
+    // 没有 offset 的文件原样返回（换行符都不动）
+    eq(api.bakeOffset(en), en, "无 offset 的 LRC 原样返回");
+
+    // 混排文件（LRC 带 offset + SRT/ASS 另一种语言）：bakeOffset 也要保留两边的行
+    const mixedFile = "[offset:1000]\r\n[00:02.00]Hello\r\n\r\n" +
+        "1\r\n00:00:01,000 --> 00:00:03,000\r\n你好";
+    const mixedBaked = api.bakeOffset(mixedFile);
+    ok(mixedBaked.indexOf("offset") < 0, "混排文件的 offset 也被烘焙");
+    const mixedOut = api.buildEntries(mixedBaked, { mergeSameTime: true });
+    eq(mixedOut.entries.length, 1, "混排文件烘焙后两种语言都在");
+    eq(mixedOut.entries[0].text, "Hello\r你好", "混排文件烘焙后合并成双语");
+
+    // 文件导入前换行被统一成 \r：offset 不在首行时也必须能烘焙
+    const crOnly = "[ti:歌名]\r[offset:1000]\r[00:02.00]Hello";
+    ok(api.bakeOffset(crOnly).indexOf("offset") < 0, "\\r 换行时 offset 也能烘焙");
+    approx(api.buildEntries(api.bakeOffset(crOnly)).entries[0].start, 1, "\\r 换行烘焙后时间正确");
+    const crlf = "[ti:歌名]\r\n[offset:1000]\r\n[00:02.00]Hello";
+    ok(api.bakeOffset(crlf).indexOf("offset") < 0, "CRLF 换行时 offset 也能烘焙");
+
+    // 两份文件 offset 不同：各自烘焙后仍应对齐在同一首歌的时间码上
+    const left = api.bakeOffset("[offset:1000]\n[00:02.00]Hello");
+    const right = api.bakeOffset("[00:01.00]你好");
+    const aligned = api.buildEntries(left + "\n" + right, { mergeSameTime: true });
+    eq(aligned.entries.length, 1, "不同 offset 的两份文件对齐后合并");
+    eq(aligned.entries[0].text, "Hello\r你好", "不同 offset 对齐后的双语层");
+
+    // 时间轴重合率用于 UI 提示"可能不是同一首歌"
+    ok(api.timeOverlapRatio("[00:01.00]A\n[00:05.00]B", "[00:01.00]甲\n[00:05.00]乙") >= 0.99,
+        "同曲时间戳重合率为 1");
+    ok(api.timeOverlapRatio("[00:01.00]A\n[00:05.00]B", "[00:11.00]甲\n[00:25.00]乙") < 0.5,
+        "异曲时间戳重合率 < 0.5");
+
+    // 同一首歌两份版本差 80ms：既能通过"同一首"判定，也能吸附后合并
+    const jitter = "[00:01.080]Hello\n[00:05.080]Again";
+    ok(api.timeOverlapRatio(jitter, "[00:01.00]你好\n[00:05.00]再来") >= 0.99,
+        "80ms 漂移仍判为同一首歌");
+    eq(api.buildEntries(api.alignTimes(jitter, "[00:01.00]你好\n[00:05.00]再来") +
+        "\n[00:01.00]你好\n[00:05.00]再来", { mergeSameTime: true }).entries.length, 2,
+        "80ms 漂移吸附后合并");
+
+    // 两个站点导出的同曲版本差几十毫秒：多文件导入时吸附后仍能合并
+    const drift = api.alignTimes("[00:01.040]Hello\n[00:05.060]Again", "[00:01.00]你好\n[00:05.00]再来");
+    const drifted = api.buildEntries(drift + "\n[00:01.00]你好\n[00:05.00]再来", { mergeSameTime: true });
+    eq(drifted.entries.length, 2, "几十毫秒漂移吸附后合并成 2 句");
+    eq(drifted.entries[0].text, "Hello\r你好", "漂移吸附后第一句成双语");
+    approx(drifted.entries[0].start, 1, "吸附到基准文件时间");
+
+    // 偏离太远的句子不吸附（避免把不同歌硬对齐）
+    const far = api.alignTimes("[00:20.00]X", "[00:01.00]Y", 50);
+    approx(api.buildEntries(far).entries[0].start, 20, "超过容差不吸附");
+    eq(api.alignTimes("[00:01.00]A", "[00:01.00]B"), "[00:01.00]A", "已对齐时原样返回");
+
+    // SRT 两个版本差 50ms：吸附后保留原出点，仍能合并成双语
+    const srtEn = "1\n00:00:01,050 --> 00:00:03,000\nHello\n\n2\n00:00:05,080 --> 00:00:07,000\nAgain";
+    const srtZh = "1\n00:00:01,000 --> 00:00:03,000\n你好\n\n2\n00:00:05,000 --> 00:00:07,000\n再来";
+    const srtAligned = api.buildEntries(api.alignTimes(srtEn, srtZh) + "\n" + srtZh, { mergeSameTime: true });
+    eq(srtAligned.entries.length, 2, "SRT 漂移吸附后仍为 2 句");
+    eq(srtAligned.entries[0].text, "Hello\r你好", "SRT 漂移吸附后成双语");
+    approx(srtAligned.entries[0].end, 3, "SRT 吸附后保留原出点");
+
+    // ASS/SAMI 等自带出点的格式，吸附后出点也不能丢
+    const assDrift = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+        "Dialogue: 0,0:00:01.08,0:00:03.00,Default,,0,0,0,,你好";
+    const assAligned = api.buildEntries(api.alignTimes(assDrift, "[00:01.00]Hello"), {});
+    approx(assAligned.entries[0].start, 1, "ASS 吸附后入点对齐");
+    approx(assAligned.entries[0].end, 3, "ASS 吸附后出点保留");
+});
 });
 
 /* ---------------- 汇总 ---------------- */
